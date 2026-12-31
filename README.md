@@ -1,72 +1,71 @@
 # Cloud-Based Task Management System (AWS Serverless)
 
-A production-quality, serverless **Task Management Dashboard** built with **React + Vite** on the frontend and **AWS API Gateway, AWS Lambda (Node.js 22), Amazon DynamoDB, and Amazon CloudWatch** on the backend—provisioned entirely with **AWS CDK (TypeScript)**.
+A production-quality, full-stack serverless **Task Management Dashboard** built with **React + Vite** and **AWS API Gateway, AWS Lambda (Node.js 22), Amazon DynamoDB + Streams, Amazon S3 (Pre-Signed URLs), Amazon EventBridge, Amazon SNS, Amazon SQS (DLQ), and Amazon CloudWatch**—provisioned entirely as Infrastructure as Code with **AWS CDK (TypeScript)** and hosted on **AWS Amplify**.
+
+---
+
+## Live Deployment
+
+| Resource | Link / Identifier |
+|---|---|
+| **Live Web App (AWS Amplify)** | [https://main.dczrcgzw2k8cz.amplifyapp.com](https://main.dczrcgzw2k8cz.amplifyapp.com) |
+| **API Gateway Endpoint** | `https://dcp3c110r4.execute-api.ap-south-1.amazonaws.com` |
+| **GitHub Repository** | [https://github.com/tthejaswini/aws-task-manager](https://github.com/tthejaswini/aws-task-manager) |
+| **AWS Region** | `ap-south-1` (Asia Pacific — Mumbai) |
+| **CloudWatch Dashboard** | `AwsTaskManagerStack-Observability` |
 
 ---
 
 ## Table of Contents
 
 1. [Project Overview](#project-overview)
-2. [Problem Statement](#problem-statement)
-3. [Architecture Diagram](#architecture-diagram)
-4. [Technology Stack](#technology-stack)
-5. [Features](#features)
-6. [Project Structure](#project-structure)
-7. [Local Setup & Testing](#local-setup--testing)
-8. [AWS Deployment Instructions](#aws-deployment-instructions)
-9. [API Documentation](#api-documentation)
-10. [Monitoring & Observability](#monitoring--observability)
-11. [Potential AWS Charges](#potential-aws-charges)
-12. [Screenshots](#screenshots)
-13. [Future Improvements](#future-improvements)
+2. [Architecture Diagram](#architecture-diagram)
+3. [Technology Stack](#technology-stack)
+4. [Features](#features)
+5. [Project Structure](#project-structure)
+6. [Local Setup & Testing](#local-setup--testing)
+7. [AWS Deployment Instructions](#aws-deployment-instructions)
+8. [API Documentation](#api-documentation)
+9. [Monitoring & Observability](#monitoring--observability)
+10. [CI/CD Pipeline](#cicd-pipeline)
+11. [Cleaning Up AWS Resources](#cleaning-up-aws-resources)
 
 ---
 
 ## Project Overview
 
-This project demonstrates how to architect, build, test, monitor, and deploy a serverless full-stack web application on AWS without managing servers or manually clicking through the AWS Console. Every cloud resource—DynamoDB table, four single-purpose Lambda functions, HTTP API Gateway, least-privilege IAM policies, CloudWatch log groups, dashboard, and error alarms—is defined as code using **AWS CDK**.
-
----
-
-## Problem Statement
-
-Traditional server-based task applications require provisioning and patching servers, configuring load balancers, and paying for idle capacity. By using a serverless event-driven architecture:
-- **Compute scales automatically** per request via AWS Lambda.
-- **Storage scales on-demand** with DynamoDB `PAY_PER_REQUEST` billing.
-- **Observability is built in** using structured JSON logs, CloudWatch metrics, dashboards, and error alarms.
+This project demonstrates end-to-end cloud engineering on AWS without managing servers or manually creating resources in the AWS Console. Beyond standard CRUD, it implements real-world event-driven and distributed AWS patterns:
+- **Event-Driven Audit Trail**: DynamoDB Streams automatically capture every task creation, update, completion, and deletion into an immutable `TaskAuditTable`.
+- **Secure Direct-to-S3 Uploads**: Short-lived (5-minute) S3 pre-signed URLs allow the browser to upload and download task attachments directly to a private S3 bucket (`BlockPublicAccess.BLOCK_ALL`).
+- **Scheduled Notifications & Failure Resilience**: An EventBridge daily cron rule triggers a digest Lambda to send overdue task alerts via SNS, backed by an encrypted SQS Dead-Letter Queue (DLQ) and CloudWatch alarm.
+- **Full Observability**: Structured JSON logs, API Gateway access logs, a multi-layer CloudWatch Dashboard, and 9 CloudWatch Alarms.
 
 ---
 
 ## Architecture Diagram
 
 ```
-┌───────────────────────────┐
-│   React + Vite Frontend   │
-│   (AWS Amplify Hosting)   │
-└─────────────┬─────────────┘
-              │ HTTPS (JSON / CORS)
-              ▼
-┌───────────────────────────┐
-│  Amazon API Gateway       │
-│  (HTTP API v2 + Logs)     │
-└─────────────┬─────────────┘
-              │
-     ┌────────┴────────┬────────────────┬────────────────┐
-     ▼                 ▼                ▼                ▼
-┌──────────┐     ┌──────────┐     ┌──────────┐     ┌──────────┐
-│CreateTask│     │ GetTasks │     │UpdateTask│     │DeleteTask│
-│  Lambda  │     │  Lambda  │     │  Lambda  │     │  Lambda  │
-└────┬─────┘     └────┬─────┘     └────┬─────┘     └────┬─────┘
-     │ PutItem        │ Scan           │ UpdateItem     │ DeleteItem
-     └────────────────┴────────┬───────┴────────────────┘
-                               ▼
-                 ┌───────────────────────────┐
-                 │     Amazon DynamoDB       │
-                 │  TasksTable (PK: taskId)  │
-                 └───────────────────────────┘
-
-  All Lambdas & API Gateway ──► Amazon CloudWatch
-                                (Structured Logs, Dashboard, Error Alarms)
+┌──────────────────────────────────┐
+│     React + Vite Frontend        │
+│     (AWS Amplify Hosting)        │
+└─────────┬──────────────┬─────────┘
+          │ HTTPS        │ Direct PUT / GET (Pre-Signed URL)
+          ▼              ▼
+┌─────────────────┐   ┌───────────────────────────────┐
+│  API Gateway    │   │   Private Amazon S3 Bucket    │
+│  (HTTP API v2)  │   │   (AttachmentsBucket, SSL)    │
+└────────┬────────┘   └───────────────────────────────┘
+         │                       ▲
+         ├───────────────────────┴── GetAttachmentUrl Lambda
+         │
+         ├──► CreateTask / GetTasks / UpdateTask / DeleteTask Lambdas
+         │         │
+         │         ▼
+         │    ┌──────────────────────┐     DynamoDB Streams     ┌───────────────┐
+         │    │  TasksTable (DDB)    │─────────────────────────►│ AuditTrailFn  │
+         │    └──────────────────────┘                          └───────┬───────┘
+         │                                                              ▼
+         └──► GetAuditLogs Lambda ◄───────────────────────────── TaskAuditTable (DDB)
 
   Amazon EventBridge (Daily 09:00 UTC)
          │
@@ -75,9 +74,15 @@ Traditional server-based task applications require provisioning and patching ser
   │NotifyOverdueTasks │────────────────►│    Amazon SNS     │──► Email Alerts
   │      Lambda       │                 │ OverdueTasksTopic │
   └─────────┬─────────┘                 └───────────────────┘
-            │ Scan (PENDING <= today)
+            │ On Failure (DLQ)
             ▼
-       TasksTable (DynamoDB)
+  ┌───────────────────┐
+  │   Amazon SQS      │  ──► CloudWatch DLQ Alarm
+  │ OverdueAlertsDlq  │
+  └───────────────────┘
+
+  All 8 Lambdas + API Gateway + DynamoDB + SQS ──► Amazon CloudWatch
+                                                   (Structured Logs, Dashboard, 9 Alarms)
 ```
 
 ---
@@ -87,30 +92,33 @@ Traditional server-based task applications require provisioning and patching ser
 | Layer | Technology |
 |---|---|
 | **Frontend** | React 19, Vite, JavaScript (ES Modules), CSS3 |
-| **Backend** | AWS Lambda (Node.js 22.x), AWS SDK for JavaScript v3 |
-| **API** | Amazon API Gateway (HTTP API v2) |
-| **Database** | Amazon DynamoDB (`PAY_PER_REQUEST`, PITR enabled) |
+| **Hosting** | AWS Amplify Hosting (`amplify.yml`) |
+| **API** | Amazon API Gateway (HTTP API v2, CORS, Access Logs) |
+| **Compute** | AWS Lambda (8 Node.js 22.x handlers, AWS SDK v3) |
+| **Database** | Amazon DynamoDB (`TasksTable` with Streams + `TaskAuditTable`) |
+| **Storage** | Amazon S3 (Private bucket + Pre-Signed URLs) |
+| **Messaging & Scheduling** | Amazon EventBridge, Amazon SNS, Amazon SQS (DLQ) |
 | **IaC** | AWS CDK v2 (TypeScript) |
-| **Observability** | Amazon CloudWatch Logs, Metrics, Dashboard, Alarms |
-| **Hosting** | AWS Amplify Hosting (`amplify.yml` included) |
-| **Testing** | Vitest + React Testing Library, Node `node:test`, CDK Assertions |
+| **Observability** | Amazon CloudWatch Logs, Metrics, Dashboard, 9 Alarms |
+| **CI/CD & Testing** | GitHub Actions, Vitest + React Testing Library, `node:test`, CDK Assertions |
 
 ---
 
 ## Features
 
+### Task Management Dashboard
 - Create, view, edit, and delete tasks
-- Toggle task completion status (`PENDING` / `COMPLETED`)
-- Assign priority levels (`LOW`, `MEDIUM`, `HIGH`)
-- Set task deadlines (`YYYY-MM-DD`) with automatic overdue detection
-- Filter tasks by status and priority, and search by title
-- Real-time dashboard statistics:
-  - Total Tasks
-  - Completed Tasks
-  - Pending Tasks
-  - High-Priority Tasks
-- Responsive sidebar navigation and mobile-friendly layout
-- Automatic fallback to local mock storage when `VITE_API_BASE_URL` is unset
+- One-click completion toggle (`PENDING` / `COMPLETED`) and inline priority cycling (`LOW`, `MEDIUM`, `HIGH`)
+- Set task deadlines (`YYYY-MM-DD`) with automatic overdue detection and alert banner
+- Search by title, filter by status/priority, and sort by newest, due date, or priority
+- Clickable stat cards (Total, Completed, Pending, High-Priority) + animated completion progress bar
+- Visual **Priority Mix** and **Deadline Health** insights
+
+### Cloud-Native Capabilities
+- **S3 File Attachments**: Attach and download files directly to a private S3 bucket using pre-signed URLs
+- **Activity Audit Feed**: Real-time audit timeline powered by DynamoDB Streams
+- **Live System Telemetry**: In-app view showing API request latency (`ms`), HTTP status codes, and active AWS service flow
+- **Automatic Local Mock Fallback**: Works offline in `localStorage` mode whenever `VITE_API_BASE_URL` is unset
 
 ---
 
@@ -118,51 +126,44 @@ Traditional server-based task applications require provisioning and patching ser
 
 ```text
 aws-task-manager/
+├── .github/workflows/ci.yml           # GitHub Actions CI pipeline
 ├── backend/
 │   ├── src/
 │   │   ├── handlers/
-│   │   │   ├── createTask.mjs       # POST /tasks
-│   │   │   ├── getTasks.mjs         # GET /tasks
-│   │   │   ├── updateTask.mjs       # PUT /tasks/{taskId}
-│   │   │   └── deleteTask.mjs       # DELETE /tasks/{taskId}
+│   │   │   ├── createTask.mjs         # POST /tasks
+│   │   │   ├── getTasks.mjs           # GET /tasks
+│   │   │   ├── updateTask.mjs         # PUT /tasks/{taskId}
+│   │   │   ├── deleteTask.mjs         # DELETE /tasks/{taskId}
+│   │   │   ├── auditTrail.mjs         # DynamoDB Stream -> TaskAuditTable
+│   │   │   ├── getAuditLogs.mjs       # GET /audit
+│   │   │   ├── getAttachmentUrl.mjs   # POST & GET /tasks/{taskId}/attachment-url
+│   │   │   └── notifyOverdueTasks.mjs # EventBridge daily -> SNS (+ SQS DLQ)
 │   │   └── lib/
-│   │       ├── dynamodb.mjs         # DynamoDB DocumentClient setup
-│   │       ├── logger.mjs           # Structured JSON CloudWatch logger
-│   │       ├── response.mjs         # HTTP response & CORS helpers
-│   │       └── validation.mjs       # Request body & field validation
-│   ├── tests/
-│   │   └── handlers.test.mjs        # Lambda CRUD & error-handling tests
-│   └── package.json
+│   │       ├── dynamodb.mjs           # DynamoDB DocumentClient
+│   │       ├── logger.mjs             # Structured JSON CloudWatch logger
+│   │       ├── response.mjs           # HTTP response & CORS helpers
+│   │       └── validation.mjs         # Input validation
+│   └── tests/handlers.test.mjs        # Backend unit & error-handling tests
 ├── infrastructure/
-│   ├── bin/app.ts                   # CDK app entrypoint
-│   ├── lib/task-manager-stack.ts    # DynamoDB, Lambdas, HTTP API, CloudWatch
-│   ├── test/task-manager-stack.test.mjs # CDK CloudFormation assertions
-│   ├── cdk.json
-│   ├── tsconfig.json
-│   └── package.json
+│   ├── bin/app.ts                     # CDK app entrypoint
+│   ├── lib/task-manager-stack.ts      # Complete AWS CDK stack
+│   └── test/task-manager-stack.test.mjs
 ├── src/
 │   ├── components/
+│   │   ├── ActivityFeed.jsx
+│   │   ├── DashboardInsights.jsx
 │   │   ├── DashboardStats.jsx
 │   │   ├── Sidebar.jsx
+│   │   ├── SystemTelemetry.jsx
 │   │   ├── TaskCard.jsx
 │   │   ├── TaskFilters.jsx
 │   │   ├── TaskForm.jsx
 │   │   └── TaskList.jsx
-│   ├── services/
-│   │   ├── api.js                   # AWS API client + local mock fallback
-│   │   └── mockTasks.js
-│   ├── test/
-│   │   ├── setup.js
-│   │   └── App.test.jsx
-│   ├── App.jsx
-│   ├── App.css
-│   ├── index.css
-│   └── main.jsx
-├── .env.example
+│   ├── services/api.js
+│   ├── services/mockTasks.js
+│   └── test/App.test.jsx
 ├── amplify.yml
-├── index.html
-├── package.json
-├── vite.config.js
+├── .env.example
 └── README.md
 ```
 
@@ -170,210 +171,76 @@ aws-task-manager/
 
 ## Local Setup & Testing
 
-### 1. Run Frontend in Local Mock Mode
-
 ```bash
+# 1. Run frontend locally (uses mock store if VITE_API_BASE_URL is unset)
 npm install
 npm run dev
-```
 
-When `VITE_API_BASE_URL` is empty, the dashboard runs against a `localStorage`-backed mock store so you can develop and test UI features without deploying to AWS.
-
-### 2. Run All Tests
-
-```bash
-# Frontend tests (Vitest + React Testing Library)
-npm test
-
-# Backend Lambda unit & error-handling tests
+# 2. Run all tests
+npm run lint && npm test
 cd backend && npm install && npm test
-
-# Infrastructure CDK template tests
-cd infrastructure && npm install && npm run build && npm test
+cd ../infrastructure && npm install && npm run build && npm test
 ```
 
 ---
 
 ## AWS Deployment Instructions
 
-### 1. Install AWS CLI
-
-Verify or install AWS CLI v2:
-```bash
-aws --version
-```
-If not installed, follow the official [AWS CLI installation guide](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html).
-
-### 2. Configure an Authorized AWS Account
-
-Configure credentials using an IAM user or AWS IAM Identity Center (SSO) with permissions to deploy CloudFormation, IAM, DynamoDB, Lambda, API Gateway, and CloudWatch:
-```bash
-aws configure
-# Verify identity:
-aws sts get-caller-identity
-```
-
-### 3. Bootstrap AWS CDK (One-Time Per Account/Region)
-
-```bash
-cd infrastructure
-npm install
-npx cdk bootstrap
-```
-
-### 4. Deploy Infrastructure
-
-First preview the synthesized CloudFormation template and changes:
-```bash
-npm run build
-npx cdk diff
-```
-
-Then deploy the stack (optionally pass `-c alertEmail=you@example.com` to subscribe your email to daily overdue task alerts):
-```bash
-npx cdk deploy
-# Or with daily email alerts:
-npx cdk deploy -c alertEmail=you@example.com
-```
-Note the `ApiUrl` printed in the stack outputs (e.g., `https://abc123.execute-api.us-east-1.amazonaws.com`).
-
-### 5. Build and Deploy the Frontend
-
-#### Option A: Connect Local Frontend to Deployed API
-Create a `.env.local` file in the project root:
-```bash
-cp .env.example .env.local
-# Edit .env.local and set VITE_API_BASE_URL=<your-ApiUrl>
-```
-Then build and preview locally:
-```bash
-npm run build
-npm run preview
-```
-
-#### Option B: Deploy via AWS Amplify Hosting
-1. Push this repository to GitHub.
-2. Open **AWS Amplify Console** -> **Create new app** -> **Host web app**.
-3. Connect your GitHub repository; Amplify will automatically detect `amplify.yml`.
-4. Add an environment variable `VITE_API_BASE_URL` with your `ApiUrl` from step 4.
-5. Deploy and open the generated Amplify URL.
-
-### 6. Test Deployed API Endpoints
-
-Replace `$API_URL` with your `ApiUrl` output:
-
-```bash
-# Create a task
-curl -s -X POST "$API_URL/tasks" \
-  -H "Content-Type: application/json" \
-  -d '{"title":"Verify AWS API","description":"Test end-to-end","priority":"HIGH","dueDate":"2027-01-15"}'
-
-# List all tasks
-curl -s "$API_URL/tasks"
-
-# Update a task (replace <taskId>)
-curl -s -X PUT "$API_URL/tasks/<taskId>" \
-  -H "Content-Type: application/json" \
-  -d '{"status":"COMPLETED"}'
-
-# Delete a task (replace <taskId>)
-curl -s -X DELETE "$API_URL/tasks/<taskId>"
-```
-
-### 7. Monitor Using CloudWatch
-
-1. Open **Amazon CloudWatch** -> **Dashboards** -> `AwsTaskManagerStack-Observability`.
-2. Inspect **Lambda Invocations**, **Lambda Errors**, **Lambda Duration (Average ms)**, and **API Gateway Requests & Errors**.
-3. Open **CloudWatch** -> **Logs** -> **Log groups** to inspect structured JSON logs from each Lambda and API Gateway access logs.
-4. Open **CloudWatch** -> **Alarms** to view the 4 error alarms (`CreateTaskErrorAlarm`, `GetTasksErrorAlarm`, `UpdateTaskErrorAlarm`, `DeleteTaskErrorAlarm`).
-
-### 8. Clean Up AWS Resources
-
-To avoid ongoing charges after testing, destroy all CDK-managed resources:
-```bash
-cd infrastructure
-npx cdk destroy
-```
-If you deployed the frontend to AWS Amplify Hosting, also delete the Amplify app from the Amplify Console.
+1. **Configure AWS CLI**:
+   ```bash
+   aws configure
+   aws sts get-caller-identity
+   ```
+2. **Bootstrap & Deploy CDK Stack**:
+   ```bash
+   cd infrastructure
+   npm install
+   npx cdk bootstrap
+   npx cdk deploy
+   # Optional: subscribe an email to daily overdue alerts
+   npx cdk deploy -c alertEmail=you@example.com
+   ```
+3. **Connect Frontend**:
+   Set `VITE_API_BASE_URL` in `.env.local` (or in AWS Amplify environment variables) to the deployed `ApiUrl` output, then build (`npm run build`) or deploy via AWS Amplify.
 
 ---
 
 ## API Documentation
 
-Base URL: `<ApiUrl>` (from `AwsTaskManagerStack.ApiUrl`)
+Base URL: `https://dcp3c110r4.execute-api.ap-south-1.amazonaws.com`
 
-### `POST /tasks` — Create Task
-- **Request Body**:
-  ```json
-  {
-    "title": "Learn AWS",
-    "description": "Understand Lambda and DynamoDB",
-    "priority": "HIGH",
-    "dueDate": "2027-01-15"
-  }
-  ```
-- **Responses**:
-  - `201 Created`: `{ "task": { "taskId": "...", "title": "...", "status": "PENDING", ... } }`
-  - `400 Bad Request`: `{ "error": "Validation failed.", "details": [...] }`
-
-### `GET /tasks` — List Tasks
-- **Optional Query Params**: `?status=PENDING|COMPLETED`, `?priority=LOW|MEDIUM|HIGH`
-- **Responses**:
-  - `200 OK`: `{ "tasks": [...] }`
-  - `400 Bad Request`: Invalid filter parameter
-
-### `PUT /tasks/{taskId}` — Update Task
-- **Request Body** (any subset of fields):
-  ```json
-  {
-    "title": "Updated title",
-    "status": "COMPLETED",
-    "priority": "LOW"
-  }
-  ```
-- **Responses**:
-  - `200 OK`: `{ "task": { ... } }`
-  - `400 Bad Request`: Missing `taskId` or invalid fields
-  - `404 Not Found`: `{ "error": "Task not found: <taskId>" }`
-
-### `DELETE /tasks/{taskId}` — Delete Task
-- **Responses**:
-  - `200 OK`: `{ "message": "Task deleted.", "taskId": "<taskId>" }`
-  - `400 Bad Request`: Missing `taskId`
-  - `404 Not Found`: `{ "error": "Task not found: <taskId>" }`
+| Method | Endpoint | Description |
+|---|---|---|
+| `POST` | `/tasks` | Create a new task (`201 Created`) |
+| `GET` | `/tasks` | List tasks (optional `?status=` and `?priority=`) |
+| `PUT` | `/tasks/{taskId}` | Update task fields or status (`200 OK`, `404` if missing) |
+| `DELETE` | `/tasks/{taskId}` | Delete a task (`200 OK`, `404` if missing) |
+| `GET` | `/audit` | Fetch recent DynamoDB Streams audit events |
+| `POST` | `/tasks/{taskId}/attachment-url` | Generate 5-min S3 pre-signed upload URL |
+| `GET` | `/tasks/{taskId}/attachment-url?key=...` | Generate 5-min S3 pre-signed download URL |
 
 ---
 
 ## Monitoring & Observability
 
-- **Structured Logging**: Every Lambda outputs single-line JSON logs with `timestamp`, `level`, `message`, `service`, `requestId`, `taskId`, and `durationMs`. Sensitive headers/credentials are never logged.
-- **Log Retention**: All Lambda and API Gateway log groups are configured with a 14-day retention policy.
-- **CloudWatch Alarms**: An alarm triggers whenever any Lambda records `>= 1` error in a 5-minute window.
+- **CloudWatch Dashboard (`AwsTaskManagerStack-Observability`)**: Tracks Lambda invocations, errors, average duration, API Gateway requests & 4xx/5xx errors, DynamoDB consumed capacity, and SQS DLQ depth.
+- **CloudWatch Alarms**: 9 alarms total (1 error alarm per Lambda + 1 SQS DLQ message alarm).
+- **Structured Logging**: Single-line JSON logs with `timestamp`, `level`, `service`, `requestId`, `taskId`, and `durationMs` (14-day retention).
 
 ---
 
-## Potential AWS Charges
+## CI/CD Pipeline
 
-All core services used in this architecture have generous **AWS Free Tier** allowances, and pay-as-you-go pricing is minimal for learning/testing workloads:
-- **AWS Lambda**: 1M free requests/month and 400,000 GB-seconds/month.
-- **Amazon API Gateway (HTTP API)**: 1M free requests/month for the first 12 months, then ~$1.00 per million requests.
-- **Amazon DynamoDB**: 25 GB storage and 25 WCU/RCU free; `PAY_PER_REQUEST` charges only per read/write unit beyond free tier. Note: Point-in-Time Recovery (PITR) incurs a small per-GB/month charge if data is stored.
-- **Amazon CloudWatch**: First 3 dashboards (up to 50 metrics) and 10 alarms are free; log ingestion/storage beyond 5 GB/month incurs standard CloudWatch Logs charges.
-- **AWS Amplify Hosting**: 1,000 build minutes/month and 15 GB served/month in the Free Tier.
-
-Always run `npx cdk destroy` when finished testing to avoid lingering charges.
+[.github/workflows/ci.yml](.github/workflows/ci.yml) runs on every push and pull request to `main`:
+- Frontend ESLint, Vite build, and Vitest suite
+- Backend Lambda `node:test` suite
+- AWS CDK TypeScript build, assertion tests, and `cdk synth`
 
 ---
 
-## Screenshots
+## Cleaning Up AWS Resources
 
-> Add screenshots of your deployed Dashboard, CloudWatch Observability Dashboard, and DynamoDB table items here after deployment.
-
----
-
-## Future Improvements
-
-- Add user authentication and multi-tenant isolation using **Amazon Cognito** + JWT authorizer on API Gateway.
-- Replace `Scan` in `GetTasks` with a DynamoDB Global Secondary Index (GSI) on `status` / `userId` for `Query` performance at scale.
-- Add SNS email notifications wired to the CloudWatch Error Alarms.
-- Add CI/CD GitHub Actions workflow to run tests and `cdk diff` on pull requests.
+```bash
+aws amplify delete-app --app-id dczrcgzw2k8cz --region ap-south-1
+cd infrastructure && npx cdk destroy
+```
